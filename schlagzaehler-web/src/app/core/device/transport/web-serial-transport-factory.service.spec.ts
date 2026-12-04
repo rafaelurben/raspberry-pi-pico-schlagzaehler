@@ -136,6 +136,47 @@ describe('WebSerialTransportFactory', () => {
     expect(transport).toBeInstanceOf(WebSerialTransport);
   });
 
+  it('should instantiate an unbound WebSerialTransport when port is null and preserve initialMetadata', () => {
+    const transport = factory.createTransport(null, undefined, {
+      usbVendorId: 0x2e8a,
+      usbProductId: 0x000a,
+    }) as WebSerialTransport;
+
+    expect(transport).toBeInstanceOf(WebSerialTransport);
+    expect(transport.getPort()).toBeNull();
+    expect(transport.getMetadata()).toEqual({
+      usbVendorId: 0x2e8a,
+      usbProductId: 0x000a,
+    });
+  });
+
+  it('should track port ownership via claimPort, releasePort, and isPortInUse', () => {
+    const port = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const transportA = factory.createTransport(null);
+    const transportB = factory.createTransport(null);
+
+    expect(factory.isPortInUse(port)).toBe(false);
+
+    factory.claimPort(port, transportA);
+    expect(factory.isPortInUse(port)).toBe(true);
+    expect(factory.isPortInUse(port, transportB)).toBe(true);
+    expect(factory.isPortInUse(port, transportA)).toBe(false);
+
+    // Non-owner cannot release another transport's claim
+    factory.releasePort(port, transportB);
+    expect(factory.isPortInUse(port, transportB)).toBe(true);
+
+    // Owner releases claim
+    factory.releasePort(port, transportA);
+    expect(factory.isPortInUse(port)).toBe(false);
+    expect(factory.isPortInUse(port, transportB)).toBe(false);
+  });
+
   it('should find matching port by vendorId and productId, ignoring busy ports', () => {
     const busyPort = {
       readable: {},
@@ -154,6 +195,51 @@ describe('WebSerialTransportFactory', () => {
       usbProductId: 0x000a,
     });
     expect(matched).toBe(availablePort);
+  });
+
+  it('should return null from findMatchingPort when multiple available ports share the same VID/PID', () => {
+    const port1 = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const port2 = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const matched = factory.findMatchingPort([port1, port2], {
+      usbVendorId: 0x2e8a,
+      usbProductId: 0x000a,
+    });
+    expect(matched).toBeNull();
+  });
+
+  it('should ignore ports claimed by another transport in findMatchingPort', () => {
+    const claimedPort = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const freePort = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const transportA = factory.createTransport(null);
+    const transportB = factory.createTransport(null);
+    factory.claimPort(claimedPort, transportA);
+
+    const matched = factory.findMatchingPort(
+      [claimedPort, freePort],
+      { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+      transportB,
+    );
+    expect(matched).toBe(freePort);
   });
 
   it('should return sole available port if no exact vendor match or single port exists', () => {
@@ -179,5 +265,33 @@ describe('WebSerialTransportFactory', () => {
 
     const matched = factory.findMatchingDevice(port, [candidate1, candidate2]);
     expect(matched).toBe(candidate2);
+  });
+
+  it('should return null from findMatchingDevice when multiple candidates share the same VID/PID', () => {
+    const port = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const candidate1 = { id: 'dev-1', metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a } };
+    const candidate2 = { id: 'dev-2', metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a } };
+
+    const matched = factory.findMatchingDevice(port, [candidate1, candidate2]);
+    expect(matched).toBeNull();
+  });
+
+  it('should return null from findMatchingDevice when port is already claimed', () => {
+    const port = {
+      readable: null,
+      writable: null,
+      getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+    } as unknown as SerialPort;
+
+    const transportA = factory.createTransport(null);
+    factory.claimPort(port, transportA);
+
+    const candidate = { id: 'dev-1', metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a } };
+    expect(factory.findMatchingDevice(port, [candidate])).toBeNull();
   });
 });

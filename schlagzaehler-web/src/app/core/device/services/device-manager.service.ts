@@ -119,6 +119,9 @@ export class DeviceManagerService implements OnDestroy {
 
     try {
       const port = await this.serialFactory.requestPort();
+      if (this.serialFactory.isPortInUse?.(port)) {
+        throw new Error('Selected serial port is already in use by another device.');
+      }
       const transport = this.serialFactory.createTransport(port, customConfig);
       const trimmedName = preferredName?.trim();
       return await this.attachDevice(transport, trimmedName || undefined);
@@ -170,21 +173,10 @@ export class DeviceManagerService implements OnDestroy {
   }
 
   /**
-   * Binds a transport to a device ID, establishing state, event, and error subscriptions,
-   * cleaning up any prior transport associated with the device ID, and initiating connection.
+   * Registers a transport's subscriptions and stores it as the active transport entry for a device
+   * without initiating a connection.
    */
-  private async bindTransport(deviceId: string, transport: DeviceTransport): Promise<void> {
-    const existingEntry = this.activeDevices.get(deviceId);
-    if (existingEntry) {
-      existingEntry.subscriptions.unsubscribe();
-      try {
-        await existingEntry.transport.disconnect();
-      } catch {
-        // Ignore disconnect errors on old transport
-      }
-      this.activeDevices.delete(deviceId);
-    }
-
+  private registerTransport(deviceId: string, transport: DeviceTransport): void {
     const subscriptions = new Subscription();
 
     subscriptions.add(
@@ -206,6 +198,25 @@ export class DeviceManagerService implements OnDestroy {
     );
 
     this.activeDevices.set(deviceId, { transport, subscriptions });
+  }
+
+  /**
+   * Binds a transport to a device ID, establishing state, event, and error subscriptions,
+   * cleaning up any prior transport associated with the device ID, and initiating connection.
+   */
+  private async bindTransport(deviceId: string, transport: DeviceTransport): Promise<void> {
+    const existingEntry = this.activeDevices.get(deviceId);
+    if (existingEntry) {
+      existingEntry.subscriptions.unsubscribe();
+      try {
+        await existingEntry.transport.disconnect();
+      } catch {
+        // Ignore disconnect errors on old transport
+      }
+      this.activeDevices.delete(deviceId);
+    }
+
+    this.registerTransport(deviceId, transport);
 
     try {
       await transport.connect();
@@ -897,6 +908,10 @@ export class DeviceManagerService implements OnDestroy {
   }
 
   private async handleAutoReconnect(port: SerialPort): Promise<void> {
+    if (this.serialFactory.isPortInUse?.(port)) {
+      return;
+    }
+
     const candidates = this.devices().filter(
       (d) =>
         d.transportType === 'serial' &&
@@ -907,6 +922,42 @@ export class DeviceManagerService implements OnDestroy {
 
     if (candidates.length === 0) {
       return;
+    }
+
+    // Do not auto-reconnect if multiple available ports share the same VID/PID
+    let portInfo: SerialPortInfo | undefined;
+    try {
+      portInfo = port.getInfo();
+    } catch {
+      portInfo = undefined;
+    }
+
+    if (portInfo?.usbVendorId !== undefined) {
+      try {
+        const allPorts = await this.serialFactory.getPorts();
+        const sameVidPidAvailable = allPorts.filter((p) => {
+          const inUse = this.serialFactory.isPortInUse
+            ? this.serialFactory.isPortInUse(p)
+            : Boolean(p.readable || p.writable);
+          if (inUse) {
+            return false;
+          }
+          try {
+            const info = p.getInfo();
+            return (
+              info.usbVendorId === portInfo?.usbVendorId &&
+              info.usbProductId === portInfo?.usbProductId
+            );
+          } catch {
+            return false;
+          }
+        });
+        if (sameVidPidAvailable.length > 1) {
+          return;
+        }
+      } catch {
+        // Ignore getPorts errors during connect event handling
+      }
     }
 
     const matchedDevice = this.serialFactory.findMatchingDevice(port, candidates);
@@ -967,6 +1018,15 @@ export class DeviceManagerService implements OnDestroy {
     this.devices.set(restoredDevices);
     this.syncDeviceCounter(restoredDevices);
 
+    // Register lazy/unbound transports for restored serial devices so reconnectDevice()
+    // stays transport-agnostic and can try getPorts() before falling back to requestPort().
+    for (const dev of restoredDevices) {
+      if (dev.transportType === 'serial') {
+        const transport = this.serialFactory.createTransport(null, undefined, dev.metadata);
+        this.registerTransport(dev.id, transport);
+      }
+    }
+
     void this.reconnectStoredDevices();
   }
 
@@ -1005,7 +1065,11 @@ export class DeviceManagerService implements OnDestroy {
       return;
     }
 
-    const availablePorts = ports.filter((port) => !port.readable && !port.writable);
+    const availablePorts = ports.filter((port) =>
+      this.serialFactory.isPortInUse
+        ? !this.serialFactory.isPortInUse(port)
+        : !port.readable && !port.writable,
+    );
     if (availablePorts.length === 0) {
       return;
     }
@@ -1013,13 +1077,21 @@ export class DeviceManagerService implements OnDestroy {
     const remainingDevices = [...candidateDevices];
     const usedPorts = new Set<SerialPort>();
 
-    // Pass 1: Match by exact USB vendor and product ID
+    // Pass 1: Match by exact USB vendor and product ID only when unambiguous
+    // (exactly 1 available port and 1 candidate device match that VID/PID)
     for (const dev of candidateDevices) {
       if (dev.metadata?.usbVendorId !== undefined) {
-        const matchingPort = availablePorts.find(
+        const matchingPorts = availablePorts.filter(
           (p) => !usedPorts.has(p) && this.isPortMatchingMetadata(p, dev.metadata),
         );
-        if (matchingPort) {
+        const matchingDevices = candidateDevices.filter(
+          (c) =>
+            c.metadata?.usbVendorId === dev.metadata?.usbVendorId &&
+            c.metadata?.usbProductId === dev.metadata?.usbProductId,
+        );
+
+        if (matchingPorts.length === 1 && matchingDevices.length === 1) {
+          const matchingPort = matchingPorts[0];
           usedPorts.add(matchingPort);
           const idx = remainingDevices.findIndex((d) => d.id === dev.id);
           if (idx >= 0) {
@@ -1030,13 +1102,16 @@ export class DeviceManagerService implements OnDestroy {
       }
     }
 
-    // Pass 2: Assign any remaining available ports to remaining stored devices
-    for (const port of availablePorts) {
-      if (usedPorts.has(port) || remainingDevices.length === 0) {
-        continue;
-      }
-      const dev = remainingDevices.shift();
-      if (dev) {
+    // Pass 2: Only assign a remaining port when there is a single remaining port and a single
+    // remaining device without metadata (or matching metadata), avoiding ambiguous guessing.
+    const remainingPorts = availablePorts.filter((p) => !usedPorts.has(p));
+    if (remainingPorts.length === 1 && remainingDevices.length === 1) {
+      const dev = remainingDevices[0];
+      const port = remainingPorts[0];
+      if (
+        dev.metadata?.usbVendorId === undefined ||
+        this.isPortMatchingMetadata(port, dev.metadata)
+      ) {
         usedPorts.add(port);
         await this.attemptReconnectStoredDevice(dev.id, port);
       }
@@ -1060,16 +1135,29 @@ export class DeviceManagerService implements OnDestroy {
 
   private async attemptReconnectStoredDevice(deviceId: string, port: SerialPort): Promise<void> {
     const dev = this.getDevice(deviceId);
-    if (!dev) {
+    if (
+      !dev ||
+      dev.state.connectionState !== 'disconnected' ||
+      this.manuallyDisconnectedDeviceIds.has(deviceId)
+    ) {
       return;
     }
 
     this.updateDeviceConnectionState(deviceId, 'connecting');
 
+    const entry = this.activeDevices.get(deviceId);
+    const reconnectable = entry?.transport as
+      { reconnectWithPort?: (port: SerialPort) => Promise<void> } | undefined;
+
     try {
-      const transport = this.serialFactory.createTransport(port);
-      await this.bindTransport(deviceId, transport);
-      const metadata = transport.getMetadata();
+      if (reconnectable && typeof reconnectable.reconnectWithPort === 'function') {
+        await reconnectable.reconnectWithPort(port);
+      } else {
+        const transport = this.serialFactory.createTransport(port);
+        await this.bindTransport(deviceId, transport);
+      }
+      const activeTransport = this.activeDevices.get(deviceId)?.transport;
+      const metadata = activeTransport?.getMetadata();
       if (metadata) {
         this.devices.update((devices) =>
           devices.map((d) =>

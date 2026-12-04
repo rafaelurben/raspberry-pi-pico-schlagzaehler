@@ -29,24 +29,34 @@ export class WebSerialTransport implements DeviceTransport {
   private cachedMetadata?: DeviceMetadata;
 
   private readonly handlePortDisconnect = (): void => {
+    if (this.port) {
+      this.factory?.releasePort?.(this.port, this);
+    }
     if (!this.isDisconnecting && this.stateSubject.value !== 'disconnected') {
       this.stateSubject.next('disconnected');
     }
   };
 
   constructor(
-    private port: SerialPort,
+    private port: SerialPort | null,
     private readonly config: SerialConfig = DEFAULT_SERIAL_CONFIG,
     private readonly factory?: WebSerialTransportFactory,
+    initialMetadata?: DeviceMetadata,
   ) {
-    this.cachedMetadata = this.extractMetadata(port);
-    this.port.addEventListener?.('disconnect', this.handlePortDisconnect);
+    this.cachedMetadata = initialMetadata ? { ...initialMetadata } : undefined;
+    if (port) {
+      const portMeta = this.extractMetadata(port);
+      if (portMeta) {
+        this.cachedMetadata = { ...this.cachedMetadata, ...portMeta };
+      }
+      port.addEventListener?.('disconnect', this.handlePortDisconnect);
+    }
   }
 
   /**
-   * Returns the underlying SerialPort instance.
+   * Returns the underlying SerialPort instance, or null if not yet bound.
    */
-  getPort(): SerialPort {
+  getPort(): SerialPort | null {
     return this.port;
   }
 
@@ -54,7 +64,8 @@ export class WebSerialTransport implements DeviceTransport {
    * Retrieves USB vendor and product ID from port metadata if available.
    */
   getMetadata(): DeviceMetadata | undefined {
-    return this.extractMetadata(this.port) ?? this.cachedMetadata;
+    const portMeta = this.port ? this.extractMetadata(this.port) : undefined;
+    return portMeta ?? this.cachedMetadata;
   }
 
   private extractMetadata(port: SerialPort): DeviceMetadata | undefined {
@@ -70,7 +81,10 @@ export class WebSerialTransport implements DeviceTransport {
   }
 
   private setPort(newPort: SerialPort): void {
-    this.port.removeEventListener?.('disconnect', this.handlePortDisconnect);
+    if (this.port && this.port !== newPort) {
+      this.factory?.releasePort?.(this.port, this);
+      this.port.removeEventListener?.('disconnect', this.handlePortDisconnect);
+    }
     this.port = newPort;
     const meta = this.extractMetadata(newPort);
     if (meta) {
@@ -80,6 +94,9 @@ export class WebSerialTransport implements DeviceTransport {
   }
 
   private async openCurrentPort(): Promise<void> {
+    if (!this.port) {
+      throw new Error('No serial port assigned.');
+    }
     if (!this.port.readable && !this.port.writable) {
       await this.port.open({
         baudRate: this.config.baudRate,
@@ -93,9 +110,9 @@ export class WebSerialTransport implements DeviceTransport {
 
   /**
    * Opens the serial port and initiates the read loop.
-   * If the current port cannot be opened (e.g. because the device was unplugged/replugged
-   * and the port handle is stale), it tries to reconnect via navigator.serial.getPorts()
-   * first before showing the native browser port picker.
+   * If no port is bound yet (e.g. after a page reload) or the current port cannot be opened
+   * (e.g. because the device was unplugged/replugged and the port handle is stale),
+   * it tries to reconnect via navigator.serial.getPorts() first before showing the native browser port picker.
    */
   async connect(): Promise<void> {
     if (this.stateSubject.value === 'connected' || this.stateSubject.value === 'connecting') {
@@ -108,20 +125,32 @@ export class WebSerialTransport implements DeviceTransport {
     this.stateSubject.next('connecting');
     this.isDisconnecting = false;
 
-    // 1. Try direct connection with current port
+    // 1. Try direct connection with current port (if assigned and not owned by another transport)
     let directError: unknown;
-    try {
-      await this.openCurrentPort();
-      this.stateSubject.next('connected');
-      this.startReading();
-      return;
-    } catch (err) {
-      directError = err;
+    if (this.port && !this.factory?.isPortInUse?.(this.port, this)) {
+      const currentPort = this.port;
+      try {
+        this.factory?.claimPort?.(currentPort, this);
+        await this.openCurrentPort();
+        this.stateSubject.next('connected');
+        this.startReading();
+        return;
+      } catch (err) {
+        this.factory?.releasePort?.(currentPort, this);
+        directError = err;
+      }
     }
 
-    // If direct connect failed and no factory is available or unsupported, fail immediately
+    // If direct connect failed (or no port is bound) and no factory is available or unsupported, fail immediately
     if (!this.factory || !this.factory.isSupported()) {
-      const error = directError instanceof Error ? directError : new Error(String(directError));
+      const error =
+        directError instanceof Error
+          ? directError
+          : new Error(
+              directError !== undefined
+                ? String(directError)
+                : 'The Web Serial API is not supported in this browser.',
+            );
       this.stateSubject.next('error');
       this.errorsSubject.next(error);
       throw error;
@@ -130,26 +159,41 @@ export class WebSerialTransport implements DeviceTransport {
     // 2. Try reconnecting via navigator.serial.getPorts() first before showing the picker
     try {
       const ports = await this.factory.getPorts();
-      const matchedPort = this.factory.findMatchingPort(ports, this.cachedMetadata);
-      if (matchedPort) {
-        this.setPort(matchedPort);
-        await this.openCurrentPort();
-        this.stateSubject.next('connected');
-        this.startReading();
-        return;
+      const matchedPort = this.factory.findMatchingPort(ports, this.cachedMetadata, this);
+      if (matchedPort && !this.factory.isPortInUse?.(matchedPort, this)) {
+        try {
+          this.factory.claimPort?.(matchedPort, this);
+          this.setPort(matchedPort);
+          await this.openCurrentPort();
+          this.stateSubject.next('connected');
+          this.startReading();
+          return;
+        } catch {
+          this.factory.releasePort?.(matchedPort, this);
+          // Fall through to requestPort picker below
+        }
       }
     } catch {
       // Fall through to requestPort picker below
     }
 
     // 3. Fallback to native browser picker (requestPort)
+    let claimedPickedPort: SerialPort | null = null;
     try {
       const pickedPort = await this.factory.requestPort();
+      if (this.factory.isPortInUse?.(pickedPort, this)) {
+        throw new Error('Selected serial port is already in use by another device.');
+      }
+      this.factory.claimPort?.(pickedPort, this);
+      claimedPickedPort = pickedPort;
       this.setPort(pickedPort);
       await this.openCurrentPort();
       this.stateSubject.next('connected');
       this.startReading();
     } catch (err) {
+      if (claimedPickedPort) {
+        this.factory.releasePort?.(claimedPickedPort, this);
+      }
       if (err instanceof DOMException && err.name === 'NotFoundError') {
         this.stateSubject.next('disconnected');
         return;
@@ -162,12 +206,36 @@ export class WebSerialTransport implements DeviceTransport {
   }
 
   /**
-   * Adopts a new SerialPort instance (e.g. upon auto-reconnect) and connects.
+   * Adopts a new SerialPort instance (e.g. upon auto-reconnect) and connects directly without showing a picker.
    */
   async reconnectWithPort(newPort: SerialPort): Promise<void> {
+    if (this.stateSubject.value === 'connected' || this.stateSubject.value === 'connecting') {
+      return;
+    }
+    if (this.factory?.isPortInUse?.(newPort, this)) {
+      const error = new Error('Selected serial port is already in use by another device.');
+      this.stateSubject.next('error');
+      this.errorsSubject.next(error);
+      throw error;
+    }
+
     await this.cleanupBeforeReconnect();
     this.setPort(newPort);
-    await this.connect();
+    this.stateSubject.next('connecting');
+    this.isDisconnecting = false;
+
+    try {
+      this.factory?.claimPort?.(newPort, this);
+      await this.openCurrentPort();
+      this.stateSubject.next('connected');
+      this.startReading();
+    } catch (err) {
+      this.factory?.releasePort?.(newPort, this);
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.stateSubject.next('error');
+      this.errorsSubject.next(error);
+      throw error;
+    }
   }
 
   /**
@@ -177,7 +245,7 @@ export class WebSerialTransport implements DeviceTransport {
     if (this.stateSubject.value !== 'connected') {
       throw new Error('Cannot send data: device is not connected.');
     }
-    if (!this.port.writable) {
+    if (!this.port?.writable) {
       throw new Error('Serial port writable stream is not available.');
     }
 
@@ -213,17 +281,20 @@ export class WebSerialTransport implements DeviceTransport {
       this.cleanupReader();
     }
 
-    try {
-      await this.port.close();
-    } catch {
-      // Port may already be closed
+    if (this.port && !this.factory?.isPortInUse?.(this.port, this)) {
+      this.factory?.releasePort?.(this.port, this);
+      try {
+        await this.port.close();
+      } catch {
+        // Port may already be closed
+      }
     }
 
     this.parser.reset();
   }
 
   private startReading(): void {
-    if (!this.port.readable) {
+    if (!this.port?.readable) {
       const error = new Error('Serial port readable stream is not available');
       this.stateSubject.next('error');
       this.errorsSubject.next(error);
@@ -261,9 +332,14 @@ export class WebSerialTransport implements DeviceTransport {
       this.isReading = false;
       this.cleanupReader();
 
-      // If disconnected unexpectedly (not via disconnect()), transition out of connected state
-      if (!this.isDisconnecting && this.stateSubject.value === 'connected') {
-        this.stateSubject.next('disconnected');
+      // If disconnected unexpectedly (not via disconnect()), release port ownership and transition out of connected state
+      if (!this.isDisconnecting) {
+        if (this.port) {
+          this.factory?.releasePort?.(this.port, this);
+        }
+        if (this.stateSubject.value === 'connected') {
+          this.stateSubject.next('disconnected');
+        }
       }
     }
   }

@@ -34,6 +34,7 @@ class MockDeviceTransport implements DeviceTransport {
     private readonly metadata?: DeviceMetadata,
     private port?: SerialPort,
     private readonly factory?: MockWebSerialTransportFactory,
+    private isUnbound = false,
   ) {}
 
   getPort(): SerialPort | undefined {
@@ -45,27 +46,47 @@ class MockDeviceTransport implements DeviceTransport {
   }
 
   async reconnectWithPort(newPort: SerialPort): Promise<void> {
+    if (this.factory?.isPortInUse(newPort, this)) {
+      const error = new Error('Selected serial port is already in use by another device.');
+      this.stateSubject.next('error');
+      this.errorsSubject.next(error);
+      throw error;
+    }
     this.port = newPort;
-    await this.connect();
+    this.isUnbound = false;
+    this.connectCalls++;
+    if (this.shouldFailConnect) {
+      this.stateSubject.next('error');
+      throw new Error('Failed to open port');
+    }
+    this.factory?.claimPort(newPort, this);
+    this.stateSubject.next('connected');
   }
 
   async connect(): Promise<void> {
     this.connectCalls++;
-    if (this.shouldFailConnect) {
+    if (this.shouldFailConnect || this.isUnbound) {
       if (this.factory) {
         const ports = await this.factory.getPorts();
-        const matched = this.factory.findMatchingPort(ports, this.metadata);
-        if (matched) {
+        const matched = this.factory.findMatchingPort(ports, this.metadata, this);
+        if (matched && !this.factory.isPortInUse(matched, this)) {
           this.port = matched;
+          this.isUnbound = false;
           this.shouldFailConnect = false;
+          this.factory.claimPort(matched, this);
           this.stateSubject.next('connected');
           return;
         }
 
         try {
           const picked = await this.factory.requestPort();
+          if (this.factory.isPortInUse(picked, this)) {
+            throw new Error('Selected serial port is already in use by another device.');
+          }
           this.port = picked;
+          this.isUnbound = false;
           this.shouldFailConnect = false;
+          this.factory.claimPort(picked, this);
           this.stateSubject.next('connected');
           return;
         } catch (err) {
@@ -73,18 +94,26 @@ class MockDeviceTransport implements DeviceTransport {
             this.stateSubject.next('disconnected');
             return;
           }
+          const error = err instanceof Error ? err : new Error(String(err));
           this.stateSubject.next('error');
-          throw err;
+          this.errorsSubject.next(error);
+          throw error;
         }
       }
       this.stateSubject.next('error');
       throw new Error('Failed to open port');
+    }
+    if (this.port) {
+      this.factory?.claimPort(this.port, this);
     }
     this.stateSubject.next('connected');
   }
 
   async disconnect(): Promise<void> {
     this.disconnectCalls++;
+    if (this.port) {
+      this.factory?.releasePort(this.port, this);
+    }
     this.stateSubject.next('disconnected');
   }
 
@@ -122,14 +151,34 @@ class MockWebSerialTransportFactory {
   supported = true;
   transportsToReturn: MockDeviceTransport[] = [];
   requestPortError: Error | null = null;
+  requestPortResult: SerialPort | null = null;
   portsToReturn: SerialPort[] = [];
   requestPortCalls = 0;
   getPortsCalls = 0;
   readonly connectSubject = new Subject<SerialPort>();
   readonly connect$ = this.connectSubject.asObservable();
+  private readonly activePortOwners = new Map<SerialPort, DeviceTransport>();
 
   isSupported(): boolean {
     return this.supported;
+  }
+
+  claimPort(port: SerialPort, owner: DeviceTransport): void {
+    this.activePortOwners.set(port, owner);
+  }
+
+  releasePort(port: SerialPort, owner: DeviceTransport): void {
+    if (this.activePortOwners.get(port) === owner) {
+      this.activePortOwners.delete(port);
+    }
+  }
+
+  isPortInUse(port: SerialPort, excludeTransport?: DeviceTransport): boolean {
+    const owner = this.activePortOwners.get(port);
+    if (owner) {
+      return owner !== excludeTransport;
+    }
+    return Boolean(port.readable || port.writable);
   }
 
   async getPorts(): Promise<SerialPort[]> {
@@ -142,14 +191,18 @@ class MockWebSerialTransportFactory {
     if (this.requestPortError) {
       throw this.requestPortError;
     }
-    return {} as SerialPort;
+    return this.requestPortResult ?? ({} as SerialPort);
   }
 
-  findMatchingPort(ports: readonly SerialPort[], metadata?: DeviceMetadata): SerialPort | null {
-    const available = ports.filter((p) => !p.readable && !p.writable);
+  findMatchingPort(
+    ports: readonly SerialPort[],
+    metadata?: DeviceMetadata,
+    excludeTransport?: DeviceTransport,
+  ): SerialPort | null {
+    const available = ports.filter((p) => !this.isPortInUse(p, excludeTransport));
     if (available.length === 0) return null;
     if (metadata?.usbVendorId !== undefined) {
-      const match = available.find((p) => {
+      const matches = available.filter((p) => {
         try {
           const info = p.getInfo();
           return (
@@ -160,35 +213,45 @@ class MockWebSerialTransportFactory {
           return false;
         }
       });
-      if (match) return match;
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) return null;
     }
-    return available[0] ?? null;
+    return available.length === 1 ? available[0] : null;
   }
 
   findMatchingDevice<T extends { metadata?: DeviceMetadata }>(
     port: SerialPort,
     candidates: readonly T[],
   ): T | null {
-    if (candidates.length === 0 || port.readable || port.writable) return null;
+    if (candidates.length === 0 || this.isPortInUse(port)) return null;
     try {
       const info = port.getInfo();
       if (info.usbVendorId !== undefined) {
-        const match = candidates.find(
+        const matches = candidates.filter(
           (c) =>
             c.metadata?.usbVendorId === info.usbVendorId &&
             (c.metadata?.usbProductId === undefined ||
               c.metadata?.usbProductId === info.usbProductId),
         );
-        if (match) return match;
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return null;
       }
     } catch {
       // Ignore
     }
-    return candidates[0] ?? null;
+    return candidates.length === 1 ? candidates[0] : null;
   }
 
-  createTransport(port?: SerialPort): DeviceTransport {
-    return this.transportsToReturn.shift() ?? new MockDeviceTransport(undefined, port, this);
+  createTransport(
+    port?: SerialPort | null,
+    _config?: unknown,
+    initialMetadata?: DeviceMetadata,
+  ): DeviceTransport {
+    const queued = this.transportsToReturn.shift();
+    if (queued) {
+      return queued;
+    }
+    return new MockDeviceTransport(initialMetadata, port ?? undefined, this, port === null);
   }
 }
 
@@ -1229,6 +1292,283 @@ describe('DeviceManagerService', () => {
       const raw = localStorage.getItem(STORAGE_KEY_DEVICES);
       const parsed: StoredDevice[] = JSON.parse(raw!);
       expect(parsed).toHaveLength(0);
+    });
+
+    it('should try getPorts() first and fall back to requestPort() picker when manually reconnecting a restored device without an active port', async () => {
+      const stored: StoredDevice[] = [
+        {
+          id: 'dev-restored',
+          name: 'Saved Pico',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+      ];
+      localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(stored));
+
+      const pickedPort = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+
+      const customFactory = new MockWebSerialTransportFactory();
+      customFactory.portsToReturn = []; // No ports available on initial page reload
+      customFactory.requestPortResult = pickedPort;
+
+      setupService(customFactory);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(service.getDevice('dev-restored')?.state.connectionState).toBe('disconnected');
+      const getPortsBefore = customFactory.getPortsCalls;
+
+      // User manually clicks Reconnect -> tries getPorts(), then opens requestPort() picker
+      await service.reconnectDevice('dev-restored');
+
+      expect(customFactory.getPortsCalls).toBe(getPortsBefore + 1);
+      expect(customFactory.requestPortCalls).toBe(1);
+      expect(service.getDevice('dev-restored')?.state.connectionState).toBe('connecting');
+    });
+
+    it('should reconnect a restored device via getPorts() without showing the picker when a single matching port becomes available', async () => {
+      const stored: StoredDevice[] = [
+        {
+          id: 'dev-restored',
+          name: 'Saved Pico',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+      ];
+      localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(stored));
+
+      const customFactory = new MockWebSerialTransportFactory();
+      customFactory.portsToReturn = []; // Empty during initial load
+
+      setupService(customFactory);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(service.getDevice('dev-restored')?.state.connectionState).toBe('disconnected');
+
+      // Port is now authorized/available before user clicks Reconnect
+      const port = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+      customFactory.portsToReturn = [port];
+
+      await service.reconnectDevice('dev-restored');
+
+      expect(customFactory.requestPortCalls).toBe(0);
+      expect(service.getDevice('dev-restored')?.state.connectionState).toBe('connecting');
+    });
+
+    it('should transition restored device back to disconnected state when user cancels the port picker on reconnect', async () => {
+      const stored: StoredDevice[] = [
+        {
+          id: 'dev-cancel',
+          name: 'Saved Pico',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+      ];
+      localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(stored));
+
+      const customFactory = new MockWebSerialTransportFactory();
+      customFactory.portsToReturn = [];
+      customFactory.requestPortError = new DOMException('No port selected', 'NotFoundError');
+
+      setupService(customFactory);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await expect(service.reconnectDevice('dev-cancel')).resolves.toBeUndefined();
+
+      expect(customFactory.requestPortCalls).toBe(1);
+      expect(service.getDevice('dev-cancel')?.state.connectionState).toBe('disconnected');
+      expect(service.getDevice('dev-cancel')?.errorMessage).toBeUndefined();
+    });
+
+    it('should NOT auto-reconnect on reload when multiple available ports share the same VID/PID, and should show picker on manual reconnect', async () => {
+      const stored: StoredDevice[] = [
+        {
+          id: 'dev-left',
+          name: 'Left Target',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+        {
+          id: 'dev-right',
+          name: 'Right Target',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+      ];
+      localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(stored));
+
+      const port1 = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+      const port2 = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+
+      const customFactory = new MockWebSerialTransportFactory();
+      customFactory.portsToReturn = [port1, port2];
+      customFactory.requestPortResult = port1;
+
+      setupService(customFactory);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Neither device should have auto-reconnected because both ports share the same VID/PID
+      expect(service.getDevice('dev-left')?.state.connectionState).toBe('disconnected');
+      expect(service.getDevice('dev-right')?.state.connectionState).toBe('disconnected');
+
+      // Manual reconnect on dev-left tries getPorts() (ambiguous) and falls back to picker
+      await service.reconnectDevice('dev-left');
+      expect(customFactory.requestPortCalls).toBe(1);
+      expect(service.getDevice('dev-left')?.state.connectionState).toBe('connecting');
+
+      // Now only port2 remains available, so manual reconnect on dev-right matches port2 via getPorts() without picker
+      await service.reconnectDevice('dev-right');
+      expect(customFactory.requestPortCalls).toBe(1);
+      expect(service.getDevice('dev-right')?.state.connectionState).toBe('connecting');
+    });
+
+    it('should NOT auto-reconnect a single stored device on reload when multiple available ports share its VID/PID', async () => {
+      const stored: StoredDevice[] = [
+        {
+          id: 'dev-single',
+          name: 'Single Saved Pico',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+      ];
+      localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(stored));
+
+      const port1 = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+      const port2 = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+
+      const customFactory = new MockWebSerialTransportFactory();
+      customFactory.portsToReturn = [port1, port2];
+
+      setupService(customFactory);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(service.getDevice('dev-single')?.state.connectionState).toBe('disconnected');
+    });
+
+    it('should NOT auto-reconnect on USB connect event when multiple available ports share the same VID/PID', async () => {
+      const port1 = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+      const port2 = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+
+      setupService();
+      const transport1 = new MockDeviceTransport(
+        { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        port1,
+        mockFactory,
+      );
+      mockFactory.transportsToReturn = [transport1];
+
+      const dev = await service.connectSerialDevice('Target 1');
+      emitHandshakeAck(transport1);
+      expect(service.getDevice(dev!.id)?.state.connectionState).toBe('connected');
+
+      // Unexpected disconnect + release
+      mockFactory.releasePort(port1, transport1);
+      transport1.stateSubject.next('disconnected');
+
+      // Two available ports with identical VID/PID are present when connect event fires
+      mockFactory.portsToReturn = [port1, port2];
+      mockFactory.connectSubject.next(port1);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(transport1.connectCalls).toBe(1);
+      expect(service.getDevice(dev!.id)?.state.connectionState).toBe('disconnected');
+    });
+
+    it('should prevent a port already connected to one device from being picked by connectSerialDevice()', async () => {
+      const sharedPort = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+
+      setupService();
+      mockFactory.requestPortResult = sharedPort;
+
+      const dev1 = await service.connectSerialDevice('Device 1');
+      expect(dev1).toBeDefined();
+      expect(service.devices()).toHaveLength(1);
+
+      // Selecting the exact same port again must fail and not create a second device
+      await expect(service.connectSerialDevice('Device 2')).rejects.toThrow(
+        'Selected serial port is already in use by another device.',
+      );
+      expect(service.devices()).toHaveLength(1);
+      expect(service.lastError()).toBe('Selected serial port is already in use by another device.');
+    });
+
+    it('should prevent a port already connected to one device from being picked when reconnecting another restored device', async () => {
+      const sharedPort = {
+        getInfo: () => ({ usbVendorId: 0x2e8a, usbProductId: 0x000a }),
+        readable: null,
+        writable: null,
+      } as unknown as SerialPort;
+
+      const stored: StoredDevice[] = [
+        {
+          id: 'dev-1',
+          name: 'Device 1',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+        {
+          id: 'dev-2',
+          name: 'Device 2',
+          transportType: 'serial',
+          metadata: { usbVendorId: 0x2e8a, usbProductId: 0x000a },
+        },
+      ];
+      localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(stored));
+
+      const customFactory = new MockWebSerialTransportFactory();
+      customFactory.portsToReturn = [];
+      customFactory.requestPortResult = sharedPort;
+
+      setupService(customFactory);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Reconnect dev-1 with sharedPort -> succeeds
+      await service.reconnectDevice('dev-1');
+      expect(service.getDevice('dev-1')?.state.connectionState).toBe('connecting');
+
+      // Reconnect dev-2 and pick the same sharedPort -> rejected, dev-1 unaffected
+      await expect(service.reconnectDevice('dev-2')).rejects.toThrow(
+        'Selected serial port is already in use by another device.',
+      );
+      expect(service.getDevice('dev-2')?.state.connectionState).toBe('error');
+      expect(service.getDevice('dev-2')?.errorMessage).toBe(
+        'Selected serial port is already in use by another device.',
+      );
+      expect(service.getDevice('dev-1')?.state.connectionState).toBe('connecting');
     });
   });
 });
